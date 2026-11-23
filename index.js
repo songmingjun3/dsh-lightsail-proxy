@@ -375,8 +375,12 @@ function sshArgs(settings) {
     '-o', 'IdentitiesOnly=yes',
     '-o', 'BatchMode=yes',
     '-o', 'ExitOnForwardFailure=yes',
-    '-o', 'ServerAliveInterval=30',
-    '-o', 'ServerAliveCountMax=3',
+    // Keepalive: probe every 10s, tolerate 6 misses (60s) before the client
+    // gives up. Shorter than the old 30s/3 so a dead link is noticed sooner and
+    // a NAT idle timeout is far less likely to kill the session.
+    '-o', 'ServerAliveInterval=10',
+    '-o', 'ServerAliveCountMax=6',
+    '-o', 'TCPKeepAlive=yes',
     '-o', 'StrictHostKeyChecking=accept-new',
     '-o', `HostKeyAlias=${settings.ec2Host}`,
     '-o', 'ConnectTimeout=15',
@@ -399,6 +403,7 @@ function createService(ctx, config) {
   let blockedReason = null;
   let watchdog = null;
   let guardFailures = 0;
+  let reconnecting = false;
   let egressCache = { at: 0, value: null };
 
   function assertNotBlocked() {
@@ -861,7 +866,13 @@ function createService(ctx, config) {
     if (!s.permanentProxy) return;
     if (!(await portOpen(s.socksHost, s.socksPort))) {
       guardFailures += 1;
-      if (guardFailures >= 3) await block(`SOCKS5 listener ${s.socksHost}:${s.socksPort} disappeared`);
+      // A dropped SSH session (NAT reset, laptop sleep, network change) is
+      // recoverable on its own. Rebuild the tunnel instead of only breaking the
+      // circuit, so the machine heals without a manual restart.
+      if (guardFailures >= 2) {
+        guardFailures = 0;
+        await reconnectTunnel(`SOCKS5 listener ${s.socksHost}:${s.socksPort} disappeared`);
+      }
       return;
     }
     if (!(await portOpen(s.proxyHost, s.proxyPort))) {
@@ -878,6 +889,39 @@ function createService(ctx, config) {
       guardFailures += 1;
       appendLog(`egress probe failed (${guardFailures}/3): ${errorOf(error)}`);
       if (guardFailures >= 3) await block(errorOf(error));
+    }
+  }
+
+  /**
+   * Rebuild SSH + bridge after a dropped session, leaving the Windows proxy and
+   * PAC untouched so other applications keep their established configuration.
+   */
+  async function reconnectTunnel(reason) {
+    if (reconnecting) return;
+    reconnecting = true;
+    try {
+      appendLog(`auto-reconnect: ${reason}`);
+      const s = settings();
+      await unblock();
+      for (const kind of ['bridge', 'ssh']) {
+        const pid = readPid(kind);
+        if (pid) await killPid(pid);
+        clearPid(kind);
+      }
+      for (const [host, port] of [[s.proxyHost, s.proxyPort], [s.socksHost, s.socksPort]]) {
+        const deadline = Date.now() + 8000;
+        while (Date.now() < deadline && await portOpen(host, port, 300)) await sleep(150);
+      }
+      await startSsh(s);
+      await startBridge(s);
+      const egressIp = await confirmEgress(s);
+      guardFailures = 0;
+      appendLog(`auto-reconnect ok: egress ${egressIp}`);
+    } catch (error) {
+      appendLog(`auto-reconnect failed: ${errorOf(error)}`);
+      await block(`auto-reconnect failed: ${errorOf(error)}`);
+    } finally {
+      reconnecting = false;
     }
   }
 
