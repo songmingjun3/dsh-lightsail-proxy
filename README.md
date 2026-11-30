@@ -31,7 +31,8 @@ SSH 用户          : ubuntu
 - **分层分流**：本机/局域网与境内域名/IP `DIRECT` 直连；境外走 Lightsail；Claude 域名在 PAC 里单独锁定，任何模式下都不漂移。
 - **关闭 Lightsail 代理（回退）**：`permanentProxyOff` 只把一般境外流量退回原代理（`fallbackProxyPort`，默认 `7890`）；Claude 仍锁定本机桥到 Lightsail，隧道保活，出口不漂移。
 - **完全恢复直连**：`restoreDirect` 让一般流量直连，Claude 依旧锁定桥到 Lightsail。
-- **fd 泄漏防护**：握手阶段 socket 可被取消，连接数上限 512，接近上限时自动重建进程，避免 `Too many open files`。
+- **连接保护**：握手阶段 socket 可被取消，连接数默认上限 512；监测句柄/套接字估计数并在超阈值时退出，由看门狗尝试恢复。Windows 采样为 Node 活跃套接字的近似值，不是系统总句柄数，无法保证发现所有泄漏。
+- **自动恢复**：看门狗串行检查监听器和出口，持续故障时尝试重建，失败后间隔重试；回退或直连模式下仍监测 Claude 隧道。恢复会中断现有连接，且无法消除上游网络故障。
 - **状态与测试**：显示 SSH/桥/出口 IP、PAC 路径、当前排除规则，并可测试 `claude.ai`、`api.anthropic.com`、`api.github.com`。
 - **活跃链接**：查看当前经 `8088` 桥的 CONNECT/HTTP 链接：目标域名、端口、持续时间、收发字节、最近结束的 30 条连接。
 - **代理延迟**：多次经 `8088 → SOCKS5 → Lightsail` 探测 HTTPS 目标，统计代理连接耗时、TLS 握手、TTFB、总延迟、最小/最大/P50/P95/抖动。
@@ -113,21 +114,31 @@ PAC 始终保留 Claude 域名锁定到本机桥，因此 Claude 出口在三种
 要点：
 
 - 关闭 Lightsail 代理**不会**停掉 SSH/桥，因为 Claude 仍需要它们；一般流量退回原代理端口。
-- `stop` 停止 SSH 隧道，桥保留继续提供 PAC，Claude 因此 fail-closed（失败而非漂移）。
+- `stop` 停止 SSH 隧道并写入停止标记，桥保留继续提供 PAC；自动看门狗不会撤销显式停止。
 - 若希望彻底卸载并让 Claude 也走原代理，需要手动在 Windows 设置里关闭代理，或删除 PAC。
+
+## 自动恢复
+
+- 看门狗每 20 秒检查一次，且串行执行：上一轮探测/重连未结束前不会重叠启动下一轮，避免旧结果覆盖新状态。
+- 本地 SOCKS、桥监听或出口连续失败时会尝试重建；重建失败后按 30 秒起、最长 5 分钟间隔重试，不会一次失败后永久卡死。
+- 自动恢复也覆盖回退和直连模式，因为 Claude 在这些模式下仍固定走本机桥。显式 `stop` 是唯一豁免。
+- 手动启动、关闭、重启、恢复直连和停止会暂停看门狗并等待在途检查结束，防止与自动恢复互相竞争。
+- 出口校验失败时停止自有的 SSH 进程，避免未验证的 SOCKS 出口继续承载流量；这不能约束不使用系统代理的程序。
 
 ## 局限
 
 - 域名命中依赖离线库，库外的新域名会按 DNS 解析结果落入国内网段才判定为境内。
 - 仅覆盖 IPv4 网段判断；纯 IPv6 目标按域名库匹配。
 - 关闭 Lightsail 代理后隧道仍保活（为 Claude 服务），不会自动退出。
+- 反连稳定性和出口稳定性取决于本机到 Lightsail 的网络；自动恢复只能重建隧道，不能消除上游链路故障。
+- PID 文件可能因进程号复用而失效，因此杀进程前会核对完整命令行（SSH 还核对 `-D` 端口、私钥和目标主机），命令行不可读时宁可不杀。
 
 ## 安装与启用
 
 插件已在当前 profile 注册为本地 bundle：
 
 ```json
-"dsh-claude-ec2": "link:E:/DSHWork/dsh-claude-ec2"
+"dsh-claude-ec2": "link:<YOUR_PLUGIN_DIRECTORY>"
 ```
 
 在 DSH 设置 → **Lightsail 代理**：
@@ -152,7 +163,7 @@ restartTunnel
 
 1. 停掉本机 `1080` SSH 与 `8088` 桥；
 2. 重新拉起并校验出口 IP；
-3. 重写 PAC 文件内容，但 **不改 `AutoConfigURL`**。
+3. 按**当前模式**（开启 / 回退 / 直连）重写 PAC 文件内容，但 **不改 `AutoConfigURL`**。
 
 结果：`ProxyEnable`、`ProxyServer`、`AutoConfigURL` 全程保持不变，其他程序不会趁机改走别的出口。
 
@@ -179,4 +190,4 @@ restartTunnel
 - CloudFront 隧道源站服务与 `<OLD_CLOUDFRONT_DOMAIN>` 配置；
 - `vpn-ssh-relay`（7890→SSH 中转）、`cloudfront-tunnel.py`；
 - 专用 Edge 窗口、Claude Desktop 专用 profile、登录/外跳临时代理等旧按钮；
-- `E:\DSHWork\claude-ec2` 旧 PowerShell 脚本包。
+- 旧版 PowerShell 脚本包。

@@ -54,6 +54,9 @@ const LOG_FILE = path.join(STATE_DIR, 'plugin.log');
 const PAC_FILE = path.join(STATE_DIR, 'lightsail.pac');
 const PROXY_BACKUP = path.join(STATE_DIR, 'system-proxy.backup.json');
 const ACTIVE_MARKER = path.join(STATE_DIR, 'lightsail.active');
+const STOPPED_MARKER = path.join(STATE_DIR, 'lightsail.stopped');
+const MODE_FILE = path.join(STATE_DIR, 'lightsail-mode.json');
+const BLOCK_FILE = path.join(STATE_DIR, 'lightsail.blocked');
 const API_PREFIX = '/api/claude-ec2';
 const PID_FILES = {
   ssh: path.join(STATE_DIR, 'ssh.pid'),
@@ -226,14 +229,69 @@ async function processCommand(pid) {
   return result.out.trim();
 }
 
+function normalizeCommandLine(command) {
+  // Compare argv fragments, not raw OS text: Windows quotes paths and mixes
+  // slash directions, so match on a canonical lowercase form.
+  return String(command || '').replace(/"/g, '').replace(/\\/g, '/').toLowerCase();
+}
+
+/**
+ * Exact identity check for OUR tunnel processes. A substring such as
+ * `http-socks-bridge.cjs` also matches a bridge from another install or plugin
+ * instance, so the full script path (and, for ssh, the -D listener, -i key and
+ * target host) must all be present before we treat a pid as ours.
+ */
+function isOurCommandLine(kind, command, settings) {
+  const text = normalizeCommandLine(command);
+  if (!text) return false;
+  if (kind === 'ssh') {
+    return /(?:^|[\s/])ssh(?:\.exe)?(?:\s|$)/.test(text)
+      && text.includes(`-d ${String(settings.socksHost).toLowerCase()}:${settings.socksPort}`)
+      && text.includes(`-i ${normalizeCommandLine(settings.keyPath)}`)
+      && text.includes(normalizeCommandLine(settings.ec2Host));
+  }
+  return text.includes(normalizeCommandLine(BRIDGE_SCRIPT));
+}
+
+async function commandLineOf(pid) {
+  if (process.platform !== 'win32') {
+    try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' '); }
+    catch { return ''; }
+  }
+  return String(await processCommand(pid) || '');
+}
+
+async function ownsProcess(kind, pid, settings) {
+  if (!pid) return false;
+  // Identity cannot be proven when the command line is unavailable; fail safe
+  // rather than risk terminating an unrelated process that reused the pid.
+  return isOurCommandLine(kind, await commandLineOf(pid), settings);
+}
+
+async function releasePid(kind, settings) {
+  const pid = readPid(kind);
+  if (!pid) return { killed: false, reason: 'no-pid' };
+  if (!(await ownsProcess(kind, pid, settings))) {
+    clearPid(kind);
+    appendLog(`${kind} pid file pointed at a foreign process (pid=${pid}); dropped the stale pid instead of killing it`);
+    return { killed: false, reason: 'stale-pid' };
+  }
+  // Re-check immediately before killing: pid reuse between the two calls would
+  // otherwise let taskkill hit a different process that inherited the number.
+  if (!(await ownsProcess(kind, pid, settings))) {
+    clearPid(kind);
+    appendLog(`${kind} pid ${pid} changed identity before kill; aborted`);
+    return { killed: false, reason: 'stale-pid' };
+  }
+  const killed = await killPid(pid);
+  clearPid(kind);
+  return { killed, reason: killed ? 'killed' : 'already-exited' };
+}
+
 async function adoptOwnedListener(kind, host, port, settings) {
   const owner = await listenerOwner(port);
   if (!owner) return null;
-  const command = await processCommand(owner);
-  const lower = String(command || '').toLowerCase();
-  const ours = kind === 'ssh'
-    ? lower.includes('ssh.exe') && lower.includes(`-d ${String(settings.socksHost).toLowerCase()}:${settings.socksPort}`) && lower.includes(String(settings.ec2Host).toLowerCase())
-    : lower.includes('http-socks-bridge.cjs');
+  const ours = isOurCommandLine(kind, await commandLineOf(owner), settings);
   if (!ours) return null;
   writePid(kind, owner);
   appendLog(`adopted existing ${kind} listener: pid=${owner}`);
@@ -405,6 +463,17 @@ function createService(ctx, config) {
   let guardFailures = 0;
   let reconnecting = false;
   let egressCache = { at: 0, value: null };
+  // --- watchdog guard state (guardCheck / reconnectTunnel / startWatchdog) ---
+  let guardRunning = false;
+  let guardPaused = false;
+  let guardDone = Promise.resolve();
+  let guardEpoch = 0;
+  let blockedRetries = 0;
+  let nextBlockedRetryAt = 0;
+  const BLOCKED_RETRY_BASE_MS = 30000;
+  const BLOCKED_RETRY_MAX_MS = 300000;
+  const blockedRetryDelay = attempt => Math.min(BLOCKED_RETRY_MAX_MS, BLOCKED_RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1));
+  // --- end watchdog guard state ---
 
   function assertNotBlocked() {
     if (blocked) throw new Error(`Lightsail proxy is blocked: ${blockedReason || 'tunnel unavailable'}. Restart the tunnel before use.`);
@@ -434,13 +503,18 @@ function createService(ctx, config) {
   async function startSsh(s) {
     assertNotBlocked();
     const existing = readPid('ssh');
-    if (isAlive(existing) && await portOpen(s.socksHost, s.socksPort)) return { started: false, pid: existing };
-    if (await portOpen(s.socksHost, s.socksPort) && !isAlive(existing)) {
+    if (existing && await ownsProcess('ssh', existing, s) && await portOpen(s.socksHost, s.socksPort)
+        && (process.platform !== 'win32' || await listenerOwner(s.socksPort) === existing)) {
+      return { started: false, pid: existing };
+    }
+    if (await portOpen(s.socksHost, s.socksPort)) {
       const adopted = await adoptOwnedListener('ssh', s.socksHost, s.socksPort, s);
       if (adopted) return { started: false, pid: adopted, adopted: true };
       throw new Error(`Port ${s.socksHost}:${s.socksPort} is already in use by another process`);
     }
-    if (isAlive(existing)) await killPid(existing);
+    // The port is free: a stale pid entry is harmless, but clear it before
+    // recording the new process so it cannot be reused by a later restart.
+    clearPid('ssh');
     const pid = spawnDetached(process.platform === 'win32' ? 'ssh.exe' : 'ssh', sshArgs(s), { windowsHide: true });
     if (!pid) throw new Error('Could not start ssh.exe');
     writePid('ssh', pid);
@@ -456,13 +530,16 @@ function createService(ctx, config) {
   async function startBridge(s) {
     assertNotBlocked();
     const existing = readPid('bridge');
-    if (isAlive(existing) && await portOpen(s.proxyHost, s.proxyPort)) return { started: false, pid: existing };
-    if (await portOpen(s.proxyHost, s.proxyPort) && !isAlive(existing)) {
+    if (existing && await ownsProcess('bridge', existing, s) && await portOpen(s.proxyHost, s.proxyPort)
+        && (process.platform !== 'win32' || await listenerOwner(s.proxyPort) === existing)) {
+      return { started: false, pid: existing };
+    }
+    if (await portOpen(s.proxyHost, s.proxyPort)) {
       const adopted = await adoptOwnedListener('bridge', s.proxyHost, s.proxyPort, s);
       if (adopted) return { started: false, pid: adopted, adopted: true };
       throw new Error(`Port ${s.proxyHost}:${s.proxyPort} is already in use by another process`);
     }
-    if (isAlive(existing)) await killPid(existing);
+    clearPid('bridge');
     const env = {
       ELECTRON_RUN_AS_NODE: '1',
       CLAUDE_HTTP_HOST: s.proxyHost,
@@ -480,6 +557,7 @@ function createService(ctx, config) {
         ...compileExclusions(s).ips,
       ].join(','),
       CLAUDE_PAC_FILE: PAC_FILE,
+      CLAUDE_BLOCK_FILE: BLOCK_FILE,
     };
     const pid = spawnDetached(NODE_BINARY, [BRIDGE_SCRIPT], { env, windowsHide: true });
     if (!pid) throw new Error('Could not start the HTTP-SOCKS bridge');
@@ -528,11 +606,24 @@ function createService(ctx, config) {
     blocked = true;
     blockedReason = reason;
     appendLog(`Lightsail proxy BLOCKED: ${reason}`);
-    // Keep the PAC in place: excluded hosts stay DIRECT, everything else points
-    // at the now-closed bridge and fails rather than falling back to another VPN.
+    // The bridge reads this file on every new connection: marking the tunnel
+    // unhealthy must actually stop Lightsail-routed traffic, not merely set an
+    // in-process flag while the PAC keeps sending traffic to a live bridge.
+    try { fs.writeFileSync(BLOCK_FILE, String(reason || 'blocked'), 'utf8'); } catch { /* best effort */ }
+    // Keep the bridge alive to serve PAC and domestic direct routes, but close
+    // the owned SSH process so unverified SOCKS traffic cannot leave via it.
+    // This cannot constrain applications that bypass the configured proxy.
+    const s = settings();
+    const stopped = await releasePid('ssh', s);
+    if (!stopped.killed && await portOpen(s.socksHost, s.socksPort)) {
+      appendLog('WARNING: SOCKS listener still exists after block; unable to enforce fail-closed on that listener');
+    }
   }
 
   async function unblock() {
+    // Always clear the on-disk marker: a stale one would keep the bridge
+    // refusing Lightsail traffic even after the tunnel recovered.
+    try { fs.rmSync(BLOCK_FILE, { force: true }); } catch { /* best effort */ }
     if (!blocked) return;
     blocked = false;
     blockedReason = null;
@@ -541,7 +632,8 @@ function createService(ctx, config) {
   }
 
   async function enablePermanentProxy() {
-    assertNotBlocked();
+    try { fs.rmSync(STOPPED_MARKER, { force: true }); } catch { /* best effort */ }
+    await unblock();
     const s = settings();
     validatePaths(s);
     await startSsh(s);
@@ -560,6 +652,8 @@ function createService(ctx, config) {
       proxyOverride: null,
     });
     fs.writeFileSync(ACTIVE_MARKER, JSON.stringify({ at: new Date().toISOString(), proxy: `${s.proxyHost}:${s.proxyPort}` }), 'utf8');
+    setMode('pac');
+    try { fs.rmSync(STOPPED_MARKER, { force: true }); } catch { /* best effort */ }
     startWatchdog();
     appendLog(`permanent proxy enabled: PAC ${PAC_FILE}, egress ${egressIp}`);
     return {
@@ -589,6 +683,8 @@ function createService(ctx, config) {
       proxyOverride: null,
     });
     try { fs.rmSync(ACTIVE_MARKER, { force: true }); } catch { /* best effort */ }
+    setMode('fallback');
+    startWatchdog();
     appendLog(`permanent proxy disabled: general traffic -> ${fallback}, Claude pinned to ${s.proxyHost}:${s.proxyPort}, tunnel kept alive for Claude`);
     return {
       enabled: false,
@@ -615,6 +711,8 @@ function createService(ctx, config) {
     });
     try { fs.rmSync(ACTIVE_MARKER, { force: true }); } catch { /* best effort */ }
     await unblock();
+    setMode('direct');
+    startWatchdog();
     appendLog('general traffic restored to DIRECT; Claude stays pinned to the bridge');
     return {
       enabled: false,
@@ -626,16 +724,57 @@ function createService(ctx, config) {
   }
 
   async function startTunnel() {
-    assertNotBlocked();
+    try { fs.rmSync(STOPPED_MARKER, { force: true }); } catch { /* best effort */ }
+    await unblock();
     const s = settings();
     validatePaths(s);
     const egressIp = await (async () => { await startSsh(s); await startBridge(s); return confirmEgress(s); })();
     if (s.permanentProxy) return enablePermanentProxy();
+    try { fs.rmSync(STOPPED_MARKER, { force: true }); } catch { /* best effort */ }
+    if (!fs.existsSync(MODE_FILE)) setMode(currentMode());
+    startWatchdog();
     return { started: true, egressIp, proxy: `http://${s.proxyHost}:${s.proxyPort}` };
   }
 
   function pacIsActive() {
     return fs.existsSync(ACTIVE_MARKER);
+  }
+
+  /**
+   * The Claude tunnel must stay alive in every mode, because Claude hosts are
+   * always pinned to the bridge in the PAC. `lightsail.active` only marks the
+   * "general traffic goes through Lightsail" mode, so using it alone would stop
+   * the watchdog from healing a dropped SSH session after the user switched to
+   * fallback or DIRECT. `lightsail.stopped` is written by the explicit stop
+   * action so a deliberate teardown is never auto-reversed.
+   */
+  function shouldWatch() {
+    if (fs.existsSync(STOPPED_MARKER)) return false;
+    return fs.existsSync(ACTIVE_MARKER) || fs.existsSync(MODE_FILE);
+  }
+
+  function setMode(mode) {
+    if (mode) atomicWriteJson(MODE_FILE, { mode, at: new Date().toISOString() });
+    else fs.rmSync(MODE_FILE, { force: true });
+  }
+
+  /**
+   * Which routing mode the PAC currently implements. Restoring a restarted
+   * tunnel must NOT silently flip the user back to "everything through
+   * Lightsail", so the mode is persisted and consulted by restartTunnel().
+   */
+  function currentMode() {
+    const stored = readJson(MODE_FILE).mode;
+    if (stored === 'pac' || stored === 'fallback' || stored === 'direct') return stored;
+    if (fs.existsSync(ACTIVE_MARKER)) return 'pac';
+    try {
+      const pac = fs.readFileSync(PAC_FILE, 'utf8');
+      const target = pac.match(/^\/\/ Other hosts\s*->\s*(.+)$/m)?.[1]?.trim();
+      if (target === 'DIRECT') return 'direct';
+      if (target === `PROXY ${settings().fallbackProxyHost}:${settings().fallbackProxyPort}`) return 'fallback';
+      if (target === `PROXY ${settings().proxyHost}:${settings().proxyPort}`) return 'pac';
+    } catch { /* PAC may be missing */ }
+    return 'pac';
   }
 
   /**
@@ -647,11 +786,8 @@ function createService(ctx, config) {
   async function restartTunnel() {
     const s = settings();
     const started = Date.now();
-    for (const kind of ['bridge', 'ssh']) {
-      const pid = readPid(kind);
-      if (pid) await killPid(pid);
-      clearPid(kind);
-    }
+    try { fs.rmSync(STOPPED_MARKER, { force: true }); } catch { /* best effort */ }
+    for (const kind of ['bridge', 'ssh']) await releasePid(kind, s);
     // Wait for the loopback ports to be released before rebinding them.
     for (const [host, port] of [[s.proxyHost, s.proxyPort], [s.socksHost, s.socksPort]]) {
       const deadline = Date.now() + 8000;
@@ -663,7 +799,10 @@ function createService(ctx, config) {
     const egressIp = await confirmEgress(s);
     // PAC content may have changed while the bridge was down; rewrite it but
     // keep AutoConfigURL pointing at the same loopback endpoint.
-    fs.writeFileSync(PAC_FILE, renderPac(s), 'utf8');
+    const mode = currentMode();
+    const defaultProxy = mode === 'direct' ? 'DIRECT' : mode === 'fallback'
+      ? `${s.fallbackProxyHost}:${s.fallbackProxyPort}` : `${s.proxyHost}:${s.proxyPort}`;
+    fs.writeFileSync(PAC_FILE, renderPac(s, { defaultProxy }), 'utf8');
     startWatchdog();
     appendLog(`tunnel restarted in-place (${Date.now() - started} ms); system proxy untouched, egress ${egressIp}`);
     return {
@@ -681,13 +820,12 @@ function createService(ctx, config) {
     // backup). We stop the SSH tunnel but KEEP the bridge alive so it still
     // serves the PAC and keeps Claude pinned to 8088: with SSH gone a Claude
     // request fails closed at the bridge instead of drifting to another egress.
+    fs.writeFileSync(STOPPED_MARKER, 'stopped', 'utf8');
     const restored = pacIsActive() || fs.existsSync(PROXY_BACKUP)
       ? await disablePermanentProxy()
       : null;
     const killed = { ssh: false, bridge: false };
-    const sshPid = readPid('ssh');
-    killed.ssh = sshPid ? await killPid(sshPid) : false;
-    clearPid('ssh');
+    killed.ssh = (await releasePid('ssh', s)).killed;
     await unblock();
     appendLog('Lightsail tunnel stopped (bridge kept for Claude fail-closed); general traffic restored');
     return { stopped: true, killed, bridgeKeptForClaude: true, restored };
@@ -846,88 +984,135 @@ function createService(ctx, config) {
     return { egressIp, expectedIp: s.ec2Host, endpoints, proxy: `http://${s.proxyHost}:${s.proxyPort}`, exclusions: compileExclusions(s) };
   }
 
-  async function guardCheck() {
-    if (blocked) {
-      // Self-heal: once the tunnel answers again, clear the breaker instead of
-      // staying blocked until a manual restart.
-      const s0 = settings();
-      if (!fs.existsSync(ACTIVE_MARKER)) return;
-      const healthy = await portOpen(s0.socksHost, s0.socksPort) && await portOpen(s0.proxyHost, s0.proxyPort);
-      if (!healthy) return;
-      const ip = await probeEgress(s0, true);
-      if (ip && (!net.isIP(s0.ec2Host) || ip === s0.ec2Host)) {
-        guardFailures = 0;
-        await unblock();
-      }
-      return;
-    }
-    if (!fs.existsSync(ACTIVE_MARKER)) return;
-    const s = settings();
-    if (!s.permanentProxy) return;
-    if (!(await portOpen(s.socksHost, s.socksPort))) {
-      guardFailures += 1;
-      // A dropped SSH session (NAT reset, laptop sleep, network change) is
-      // recoverable on its own. Rebuild the tunnel instead of only breaking the
-      // circuit, so the machine heals without a manual restart.
-      if (guardFailures >= 2) {
-        guardFailures = 0;
-        await reconnectTunnel(`SOCKS5 listener ${s.socksHost}:${s.socksPort} disappeared`);
-      }
-      return;
-    }
-    if (!(await portOpen(s.proxyHost, s.proxyPort))) {
-      guardFailures += 1;
-      if (guardFailures >= 3) await block(`HTTP bridge ${s.proxyHost}:${s.proxyPort} disappeared`);
-      return;
-    }
-    try {
-      await confirmEgress(s);
+  function resetGuardState(reason) {
+    guardEpoch += 1;
+    guardFailures = 0;
+    blockedRetries = 0;
+    nextBlockedRetryAt = 0;
+    if (reason) appendLog(`watchdog generation ${guardEpoch}: ${reason}`);
+  }
+
+  function validGuardEpoch(epoch) {
+    return epoch === guardEpoch && !guardPaused && shouldWatch();
+  }
+
+  function noteGuardFailure(epoch, stage, error) {
+    if (!validGuardEpoch(epoch)) return 0;
+    guardFailures += 1;
+    appendLog(`guard ${stage} failed (${guardFailures}/3, epoch=${epoch}): ${errorOf(error)}`);
+    if (guardFailures >= 3) {
       guardFailures = 0;
-    } catch (error) {
-      // Require consecutive failures so transient TLS/rate-limit hiccups do not
-      // tear down a healthy tunnel.
-      guardFailures += 1;
-      appendLog(`egress probe failed (${guardFailures}/3): ${errorOf(error)}`);
-      if (guardFailures >= 3) await block(errorOf(error));
+      return 3;
+    }
+    return guardFailures;
+  }
+
+  async function guardCheckBlocked(epoch) {
+    if (Date.now() < nextBlockedRetryAt || !validGuardEpoch(epoch)) return;
+    await reconnectTunnel('blocked retry', { epoch });
+  }
+
+  async function guardCheck() {
+    if (guardRunning || guardPaused) return;
+    guardRunning = true;
+    let finishGuard;
+    guardDone = new Promise(resolve => { finishGuard = resolve; });
+    const epoch = guardEpoch;
+    try {
+      if (!shouldWatch()) return;
+      const s = settings();
+      // All modes keep the active Claude tunnel under guard: the PAC pins Claude
+      // to the bridge even after the general proxy is switched to fallback or
+      // DIRECT. Only an explicit stop (STOPPED_MARKER) opts out.
+      if (blocked) {
+        await guardCheckBlocked(epoch);
+        return;
+      }
+      if (!(await portOpen(s.socksHost, s.socksPort))) {
+        if (noteGuardFailure(epoch, 'socks', 'SOCKS listener missing') >= 3) {
+          await reconnectTunnel(`SOCKS5 listener ${s.socksHost}:${s.socksPort} disappeared`, { epoch });
+        }
+        return;
+      }
+      if (!validGuardEpoch(epoch)) return;
+      if (!(await portOpen(s.proxyHost, s.proxyPort))) {
+        if (noteGuardFailure(epoch, 'bridge', 'HTTP bridge listener missing') >= 3) {
+          await reconnectTunnel(`HTTP bridge ${s.proxyHost}:${s.proxyPort} disappeared`, { epoch });
+        }
+        return;
+      }
+      if (!validGuardEpoch(epoch)) return;
+      try {
+        await confirmEgress(s);
+        if (validGuardEpoch(epoch)) guardFailures = 0;
+      } catch (error) {
+        const failures = noteGuardFailure(epoch, 'egress', error);
+        if (failures >= 3) {
+          await reconnectTunnel(`egress check failed: ${errorOf(error)}`, { epoch });
+        }
+      }
+    } finally {
+      guardRunning = false;
+      finishGuard();
     }
   }
 
   /**
    * Rebuild SSH + bridge after a dropped session, leaving the Windows proxy and
    * PAC untouched so other applications keep their established configuration.
+   * Serialized: an in-flight rebuild cannot be raced by another tick or probe.
    */
-  async function reconnectTunnel(reason) {
+  async function reconnectTunnel(reason, options = {}) {
     if (reconnecting) return;
     reconnecting = true;
+    const epoch = options.epoch ?? guardEpoch;
+    const wasBlocked = blocked;
     try {
-      appendLog(`auto-reconnect: ${reason}`);
+      appendLog(`auto-reconnect (epoch=${epoch}): ${reason}`);
       const s = settings();
+      if (!validGuardEpoch(epoch)) return;
       await unblock();
-      for (const kind of ['bridge', 'ssh']) {
-        const pid = readPid(kind);
-        if (pid) await killPid(pid);
-        clearPid(kind);
-      }
+      if (!validGuardEpoch(epoch)) return;
+      for (const kind of ['bridge', 'ssh']) await releasePid(kind, s);
       for (const [host, port] of [[s.proxyHost, s.proxyPort], [s.socksHost, s.socksPort]]) {
         const deadline = Date.now() + 8000;
-        while (Date.now() < deadline && await portOpen(host, port, 300)) await sleep(150);
+        while (Date.now() < deadline && await portOpen(host, port, 300)) {
+          if (!validGuardEpoch(epoch)) return;
+          await sleep(150);
+        }
       }
+      if (!validGuardEpoch(epoch)) return;
       await startSsh(s);
+      if (!validGuardEpoch(epoch)) return;
       await startBridge(s);
+      if (!validGuardEpoch(epoch)) return;
       const egressIp = await confirmEgress(s);
+      if (!validGuardEpoch(epoch)) return;
       guardFailures = 0;
-      appendLog(`auto-reconnect ok: egress ${egressIp}`);
+      blockedRetries = 0;
+      nextBlockedRetryAt = 0;
+      appendLog(`auto-reconnect ok: egress ${egressIp} (epoch=${epoch})`);
     } catch (error) {
       appendLog(`auto-reconnect failed: ${errorOf(error)}`);
-      await block(`auto-reconnect failed: ${errorOf(error)}`);
+      if (validGuardEpoch(epoch)) {
+        await block(`auto-reconnect failed: ${errorOf(error)}`);
+        blockedRetries = wasBlocked ? blockedRetries + 1 : 1;
+        // Keep a spaced retry alive even after a failed rebuild.
+        nextBlockedRetryAt = Date.now() + blockedRetryDelay(blockedRetries);
+      }
     } finally {
       reconnecting = false;
     }
   }
 
   function startWatchdog() {
+    if (!shouldWatch()) return;
     if (watchdog) return;
-    watchdog = ctx.setInterval(() => { void guardCheck(); }, 20000);
+    // guardRunning spans probes and reconnects, so overlapping interval ticks
+    // are ignored rather than applying stale results to a new tunnel.
+    watchdog = ctx.setInterval(() => {
+      void guardCheck().catch(error => appendLog(`watchdog tick failed: ${errorOf(error)}`));
+    }, 20000);
   }
 
   async function fallbackClients() {
@@ -1018,7 +1203,35 @@ function createService(ctx, config) {
     } catch { return { lines: [], file: LOG_FILE, empty: true }; }
   }
 
+  let lifecycleQueue = Promise.resolve();
+  function lifecycle(action, operation) {
+    const task = lifecycleQueue.catch(() => {}).then(async () => {
+      guardPaused = true;
+      resetGuardState(`manual ${action}`);
+      if (action === 'stop') {
+        ensureState();
+        fs.writeFileSync(STOPPED_MARKER, 'stopped', 'utf8');
+      }
+      try {
+        await guardDone;
+        return await operation();
+      } finally {
+        guardPaused = false;
+        startWatchdog();
+      }
+    });
+    lifecycleQueue = task;
+    return task;
+  }
+
   async function execute(action, payload = {}) {
+    if (['startTunnel', 'restartTunnel', 'permanentProxyOn', 'permanentProxyOff', 'restoreDirect', 'stop'].includes(action)) {
+      return lifecycle(action, () => executeUnlocked(action, payload));
+    }
+    return executeUnlocked(action, payload);
+  }
+
+  async function executeUnlocked(action, payload = {}) {
     switch (action) {
       case 'status': return status();
       case 'saveSettings': return saveSettings(payload);
@@ -1132,29 +1345,22 @@ function createService(ctx, config) {
   }
 
   ensureState();
-  void (async () => {
-    try {
-      if (fs.existsSync(ACTIVE_MARKER)) {
-        startWatchdog();
-        const s = settings();
-        if (!(await portOpen(s.proxyHost, s.proxyPort)) || !(await portOpen(s.socksHost, s.socksPort))) {
-          try {
-            await unblock();
-            await startSsh(s);
-            await startBridge(s);
-            await confirmEgress(s);
-            appendLog('permanent proxy tunnel recovered after plugin reload');
-          } catch (error) {
-            await block(`recovery failed: ${errorOf(error)}`);
-          }
-        }
-      }
-    } catch (error) { appendLog(`startup recovery failed: ${errorOf(error)}`); }
-  })();
+  // A fresh process starts with blocked=false, so any block marker left by the
+  // previous run is stale and would make the restarted bridge refuse Lightsail
+  // traffic forever. Clear it before the first connection can be evaluated.
+  try { fs.rmSync(BLOCK_FILE, { force: true }); } catch { /* best effort */ }
+  if (shouldWatch()) {
+    startWatchdog();
+    // Reuse the serialized, cancellable guard path for startup recovery.
+    void guardCheck().catch(error => appendLog(`startup guard failed: ${errorOf(error)}`));
+  }
   appendLog(`plugin loaded: node=${NODE_BINARY} api=${API_PREFIX}`);
 
   return {
-    execute, status, saveSettings, startTunnel, restartTunnel, enablePermanentProxy, disablePermanentProxy, restoreDirect, stop: stopAll, test, connections, latency, log,
+    execute, status, saveSettings,
+    startTunnel: () => execute('startTunnel'), restartTunnel: () => execute('restartTunnel'),
+    enablePermanentProxy: () => execute('permanentProxyOn'), disablePermanentProxy: () => execute('permanentProxyOff'),
+    restoreDirect: () => execute('restoreDirect'), stop: () => execute('stop'), test, connections, latency, log,
     dispose() { /* detached processes intentionally survive a plugin reload */ },
   };
 }
